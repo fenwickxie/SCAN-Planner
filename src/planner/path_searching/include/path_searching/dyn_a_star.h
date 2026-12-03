@@ -6,6 +6,7 @@
 #include <Eigen/Eigen>
 #include <plan_env/grid_map.h>
 #include <queue>
+#include <functional>
 
 constexpr double inf = 1 >> 20;
 struct GridNode;
@@ -49,6 +50,8 @@ public:
 
 class AStar
 {
+public:
+	using OccupancyQuery = std::function<int(const Eigen::Vector3d &, double)>;
 private:
 	GridMap::Ptr grid_map_;
 
@@ -59,14 +62,17 @@ private:
 	double getEuclHeu(GridNodePtr node1, GridNodePtr node2);
 	inline double getHeu(GridNodePtr node1, GridNodePtr node2);
 
-	bool ConvertToIndexAndAdjustStartEndPoints(const Eigen::Vector3d start_pt, const Eigen::Vector3d end_pt, Eigen::Vector3i &start_idx, Eigen::Vector3i &end_idx);
+	bool ConvertToIndexAndAdjustStartEndPoints(const Eigen::Vector3d start_pt, const Eigen::Vector3d end_pt, Eigen::Vector3i &start_idx, Eigen::Vector3i &end_idx, const OccupancyQuery &query);
 
 	inline Eigen::Vector3d Index2Coord(const Eigen::Vector3i &index) const;
 	inline bool Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) const;
 
 	//bool (*checkOccupancyPtr)( const Eigen::Vector3d &pos );
 
-	inline int checkOccupancy(const Eigen::Vector3d &pos, const double yaw) { return grid_map_->getInflateOccupancy(pos, yaw); }
+	inline int checkOccupancy(const Eigen::Vector3d &pos, const double yaw, const OccupancyQuery &query)
+	{
+		return query ? query(pos, yaw) : grid_map_->getInflateOccupancy(pos, yaw);
+	}
 
 	std::vector<GridNodePtr> retrievePath(GridNodePtr current);
 
@@ -91,6 +97,8 @@ public:
 	void initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size);
 
 	ASTAR_RET AstarSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt);
+	ASTAR_RET AstarSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt,
+	                     const OccupancyQuery &query);
 
 	std::vector<Eigen::Vector3d> getPath();
 };

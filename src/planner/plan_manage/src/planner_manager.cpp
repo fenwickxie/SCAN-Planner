@@ -2,6 +2,8 @@
 #include <plan_manage/planner_manager.h>
 #include <chrono>
 #include <thread>
+#include <stdexcept>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 
 namespace scan_planner
 {
@@ -50,7 +52,12 @@ namespace scan_planner
     node_ = node;
     /* read algorithm parameters */
     const auto get_double = [node](const std::string &name, double default_value) {
-      if (!node->has_parameter(name)) node->declare_parameter<double>(name, default_value);
+      if (!node->has_parameter(name))
+      {
+        rcl_interfaces::msg::ParameterDescriptor descriptor;
+        descriptor.read_only = name.rfind("hard.", 0) == 0;
+        node->declare_parameter<double>(name, default_value, descriptor);
+      }
       return node->get_parameter(name).as_double();
     };
     pp_.max_vel_ = get_double("manager.max_vel", -1.0);
@@ -61,16 +68,88 @@ namespace scan_planner
     pp_.feasibility_tolerance_ = get_double("manager.feasibility_tolerance", 0.0);
     pp_.ctrl_pt_dist = get_double("manager.control_points_distance", -1.0);
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
+    rcl_interfaces::msg::ParameterDescriptor read_only;
+    read_only.read_only = true;
+    if (!node->has_parameter("optimization.backend"))
+      node->declare_parameter<std::string>("optimization.backend", "lbfgs", read_only);
+    optimizer_backend_ = node->get_parameter("optimization.backend").as_string();
+    if (optimizer_backend_ != "lbfgs" && optimizer_backend_ != "socp")
+      throw std::invalid_argument("optimization.backend must be lbfgs or socp");
+    if (optimizer_backend_ == "socp")
+    {
+      if (!HardConstraintOptimizer::available())
+        throw std::runtime_error("SOCP requested but unavailable: rebuild bspline_opt with SCAN_ENABLE_SOCP=ON");
+      hard_options_.max_velocity = pp_.max_vel_;
+      hard_options_.max_acceleration = pp_.max_acc_;
+      hard_options_.smooth_weight = get_double("hard.smooth_weight", 1.0);
+      hard_options_.reference_weight = get_double("hard.reference_weight", 1.0);
+      hard_options_.geometry_margin = get_double("hard.geometry_margin", 0.002);
+      hard_options_.velocity_margin = get_double("hard.velocity_margin", 0.005);
+      hard_options_.acceleration_margin = get_double("hard.acceleration_margin", 0.005);
+      hard_options_.position_tolerance = get_double("hard.position_tolerance", 1e-5);
+      hard_options_.velocity_tolerance = get_double("hard.velocity_tolerance", 1e-5);
+      hard_options_.acceleration_tolerance = get_double("hard.acceleration_tolerance", 1e-5);
+      hard_options_.solver_tolerance = get_double("hard.solver_tolerance", 1e-7);
+      const auto get_int = [node](const std::string &key, int value) {
+        rcl_interfaces::msg::ParameterDescriptor descriptor;
+        descriptor.read_only = true;
+        if (!node->has_parameter(key)) node->declare_parameter<int>(key, value, descriptor);
+        const auto result = node->get_parameter(key).as_int();
+        if (result < 0 || result > 1000000) throw std::invalid_argument(key + " outside resource bounds");
+        return static_cast<int>(result);
+      };
+      hard_options_.max_iterations = get_int("hard.max_iterations", 10000);
+      hard_options_.max_control_points = get_int("hard.max_control_points", 200);
+      if (!node->has_parameter("hard.fix_height"))
+        node->declare_parameter<bool>("hard.fix_height", true, read_only);
+      hard_options_.fix_height = node->get_parameter("hard.fix_height").as_bool();
+      hard_clearance_ = get_double("hard.clearance", 0.20);
+      hard_time_budget_ = get_double("hard.time_budget", 0.50);
+      hard_time_scale_ = get_double("hard.time_scale", 1.3);
+      hard_time_retries_ = get_int("hard.time_retries", 6);
+      hard_search_resolution_ = get_double("hard.search_resolution", 0.10);
+      hard_corridor_expansion_ << get_double("hard.corridor_expansion_xy", 0.8),
+          get_double("hard.corridor_expansion_xy", 0.8),
+          get_double("hard.corridor_expansion_z", 0.2);
+      const auto error = hard_options_.validate();
+      if (!error.empty()) throw std::invalid_argument(error);
+      if (!std::isfinite(pp_.ctrl_pt_dist) || pp_.ctrl_pt_dist <= 0 ||
+          !std::isfinite(pp_.planning_horizon_) || pp_.planning_horizon_ <= 0)
+        throw std::invalid_argument("Hard mode requires positive control-point spacing and planning horizon");
+      for (const auto *key : {"grid_map.resolution", "grid_map.sliding_map_size_x",
+                              "grid_map.sliding_map_size_y", "grid_map.sliding_map_size_z"})
+      {
+        const double value = get_double(key, -1.0);
+        if (!std::isfinite(value) || value <= 0)
+          throw std::invalid_argument(std::string("Hard mode requires positive ") + key);
+      }
+      if (!std::isfinite(hard_clearance_) || hard_clearance_ < 0 ||
+          !std::isfinite(hard_time_budget_) || hard_time_budget_ <= 0 || hard_time_budget_ > 30 ||
+          !std::isfinite(hard_time_scale_) || hard_time_scale_ <= 1 || hard_time_scale_ > 3 ||
+          hard_time_retries_ > 10 || !std::isfinite(hard_search_resolution_) || hard_search_resolution_ <= 0 ||
+          !hard_corridor_expansion_.allFinite() || (hard_corridor_expansion_.array() <= 0).any() ||
+          (hard_corridor_expansion_.array() > 5).any())
+        throw std::invalid_argument("Invalid hard corridor, retry or time-budget parameters");
+    }
 
     local_data_.traj_id_ = 0;
     grid_map_.reset(new GridMap);
     grid_map_->initMap(node_);
 
-    bspline_optimizer_rebound_.reset(new BsplineOptimizer);
-    bspline_optimizer_rebound_->setParam(node_);
-    bspline_optimizer_rebound_->setEnvironment(grid_map_);
-    bspline_optimizer_rebound_->a_star_.reset(new AStar);
-    bspline_optimizer_rebound_->a_star_->initGridMap(grid_map_, Eigen::Vector3i(100, 100, 100));
+    if (optimizer_backend_ == "lbfgs")
+    {
+      bspline_optimizer_rebound_.reset(new BsplineOptimizer);
+      bspline_optimizer_rebound_->setParam(node_);
+      bspline_optimizer_rebound_->setEnvironment(grid_map_);
+      bspline_optimizer_rebound_->a_star_.reset(new AStar);
+      bspline_optimizer_rebound_->a_star_->initGridMap(grid_map_, Eigen::Vector3i(100, 100, 100));
+    }
+    else
+    {
+      hard_search_.reset(new AStar);
+      hard_search_->initGridMap(grid_map_, Eigen::Vector3i(100, 100, 100));
+    }
+    RCLCPP_INFO(node_->get_logger(), "Trajectory optimizer backend: %s", optimizer_backend_.c_str());
 
     visualization_ = vis;
   }
@@ -90,6 +169,15 @@ namespace scan_planner
     cout.precision(3);
     cout << "start: " << start_pt.transpose() << ", " << start_vel.transpose() << "\ngoal:" << local_target_pt.transpose() << ", " << local_target_vel.transpose()
          << endl;
+
+    if (optimizer_backend_ == "socp" &&
+        (!start_pt.allFinite() || !start_vel.allFinite() || !start_acc.allFinite() ||
+         !local_target_pt.allFinite() || !local_target_vel.allFinite()))
+    {
+      RCLCPP_WARN(node_->get_logger(), "Hard trajectory rejected: nonfinite input state");
+      ++continuous_failures_count_;
+      return false;
+    }
 
     if ((start_pt - local_target_pt).norm() < 0.2)
     {
@@ -252,6 +340,20 @@ namespace scan_planner
 
     Eigen::MatrixXd ctrl_pts;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
+
+    if (optimizer_backend_ == "socp")
+    {
+      const TrajectoryBoundary start{start_pt, start_vel, start_acc};
+      const TrajectoryBoundary end{local_target_pt, local_target_vel, Eigen::Vector3d::Zero()};
+      if (!optimizeHardTrajectory(ctrl_pts, ts, start, end))
+      {
+        ++continuous_failures_count_;
+        return false;
+      }
+      updateTrajInfo(UniformBspline(ctrl_pts, 3, ts), node_->now());
+      continuous_failures_count_ = 0;
+      return true;
+    }
 
     vector<vector<Eigen::Vector3d>> a_star_paths;
     a_star_paths = bspline_optimizer_rebound_->initControlPoints(ctrl_pts, true);
@@ -471,6 +573,90 @@ namespace scan_planner
     global_data_.setGlobalTraj(gl_traj, time_now);
 
     return true;
+  }
+
+  bool SCANPlannerManager::optimizeHardTrajectory(
+      Eigen::MatrixXd &points, double &interval,
+      const TrajectoryBoundary &start, const TrajectoryBoundary &end)
+  {
+    using Clock = HardConstraintOptimizer::Clock;
+    const auto deadline = Clock::now() +
+        std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(hard_time_budget_));
+    const auto reject = [this](const std::string &reason) {
+      RCLCPP_WARN(node_->get_logger(), "Hard trajectory rejected: %s", reason.c_str());
+      return false;
+    };
+    if (points.cols() < 6 || points.cols() > hard_options_.max_control_points ||
+        !points.allFinite() || !std::isfinite(interval) || interval <= 0)
+      return reject("invalid reference size, values, or interval");
+    const uint64_t revision = grid_map_->revision();
+    const double search_step = std::max(grid_map_->getResolution(), hard_search_resolution_);
+    const auto guide_query = [&](const Eigen::Vector3d &position, double) {
+      if (Clock::now() >= deadline || grid_map_->revision() != revision) return -1;
+      return grid_map_->certifyBodyBox(position, position,
+          hard_clearance_ + hard_options_.geometry_margin + search_step, deadline) ? 0 : 1;
+    };
+    if (hard_search_->AstarSearch(search_step, start.position, end.position, guide_query) != ASTAR_RET::SUCCESS)
+      return reject("no discrete guide");
+    const auto path = hard_search_->getPath();
+    if (path.size() < 2) return reject("guide has fewer than two points");
+    if (Clock::now() >= deadline) return reject("deadline during guide search");
+    std::vector<double> lengths(path.size(), 0.0);
+    for (size_t i = 1; i < path.size(); ++i)
+      lengths[i] = lengths[i - 1] + (path[i] - path[i - 1]).norm();
+    if (!std::isfinite(lengths.back()) || lengths.back() <= 0) return reject("degenerate guide");
+    Eigen::MatrixXd reference = points;
+    for (int j = 0; j < points.cols(); ++j)
+    {
+      const double fraction = std::clamp(
+          static_cast<double>(j - 1) / (points.cols() - 3), 0.0, 1.0);
+      const double distance = fraction * lengths.back();
+      auto upper = std::upper_bound(lengths.begin(), lengths.end(), distance);
+      const size_t i = std::min(static_cast<size_t>(upper - lengths.begin()), path.size() - 1);
+      if (i == 0) reference.col(j) = path.front();
+      else
+      {
+        const double segment = lengths[i] - lengths[i - 1];
+        if (segment <= 0) return reject("duplicate terminal guide samples");
+        reference.col(j) = path[i - 1] + (distance - lengths[i - 1]) / segment * (path[i] - path[i - 1]);
+      }
+    }
+    std::vector<CorridorBox> boxes;
+    const auto certify = [&](const CorridorBox &box) {
+      return grid_map_->revision() == revision &&
+          grid_map_->certifyBodyBox(box.lower, box.upper, hard_clearance_, deadline);
+    };
+    std::string error;
+    if (!buildBoxCorridors(reference, grid_map_->getResolution(), hard_corridor_expansion_,
+                           certify, deadline, boxes, error))
+      return reject(error);
+    double h = interval;
+    for (int attempt = 0; attempt <= hard_time_retries_; ++attempt)
+    {
+      const auto result = HardConstraintOptimizer::solve(reference, h, start, end, boxes, hard_options_, deadline);
+      if (result.success())
+      {
+        if (grid_map_->revision() != revision) return reject("map version changed during solve");
+        for (const auto &box : boxes)
+          if (!certify(box)) return reject("corridor recertification failed or deadline");
+        const auto verified = HardConstraintOptimizer::verify(
+            result.control_points, reference, h, start, end, boxes, hard_options_);
+        if (!verified.success()) return reject(verified.message);
+        if (Clock::now() >= deadline || grid_map_->revision() != revision)
+          return reject("deadline or version changed before publication");
+        points = verified.control_points;
+        interval = h;
+        RCLCPP_INFO(node_->get_logger(),
+                    "Hard trajectory verified: h=%.4f, v=%.4f, a=%.4f, iterations=%d",
+                    h, verified.max_velocity, verified.max_acceleration, result.iterations);
+        return true;
+      }
+      RCLCPP_WARN(node_->get_logger(), "Hard solve attempt %d: %s", attempt, result.message.c_str());
+      if (result.status != HardOptimizerStatus::Infeasible) return false;
+      // Rebuild endpoint constraints for each h; never rescale the accepted spline afterwards.
+      h *= hard_time_scale_;
+    }
+    return reject("no feasible solution within configured fixed-time attempts");
   }
 
   bool SCANPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points)

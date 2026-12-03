@@ -197,6 +197,7 @@ void GridMap::initMap(rclcpp::Node *node)
 
 void GridMap::updateMapBoundaryFromIndex()
 {
+  ++revision_;
   mp_.map_bound_min_idx_ = mp_.map_origin_idx_ - mp_.map_voxel_num_ / 2;
   mp_.map_bound_max_idx_ = mp_.map_bound_min_idx_ + mp_.map_voxel_num_ - Eigen::Vector3i::Ones();
 
@@ -227,6 +228,7 @@ void GridMap::rebuildInflationOffsets()
 
 void GridMap::resetAllMapData()
 {
+  ++revision_;
   std::fill(md_.occupancy_buffer_.begin(), md_.occupancy_buffer_.end(), mp_.clamp_min_log_ - mp_.unknown_flag_);
   std::fill(md_.occupancy_buffer_inflate_.begin(), md_.occupancy_buffer_inflate_.end(), 0);
   std::fill(md_.occupancy_buffer_inflate_cnt_.begin(), md_.occupancy_buffer_inflate_cnt_.end(), 0);
@@ -294,6 +296,7 @@ void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odd
   const bool was_occ = md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_;
   const bool now_occ = new_log_odds > mp_.min_occupancy_log_;
 
+  if (md_.occupancy_buffer_[addr] != new_log_odds) ++revision_;
   md_.occupancy_buffer_[addr] = new_log_odds;
   if (was_occ != now_occ)
     updateInflation(id, now_occ ? 1 : -1);
@@ -301,6 +304,7 @@ void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odd
 
 void GridMap::resetCellByAddress(int addr)
 {
+  ++revision_;
   Eigen::Vector3i id_g;
   hashIdToGlobalIndex(addr, id_g);
   if (md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_)
@@ -311,6 +315,46 @@ void GridMap::resetCellByAddress(int addr)
   md_.count_hit_and_miss_[addr] = 0;
   md_.flag_rayend_[addr] = -1;
   md_.flag_traverse_[addr] = -1;
+}
+
+bool GridMap::certifyBodyBox(const Eigen::Vector3d &lower, const Eigen::Vector3d &upper,
+                             double clearance, std::chrono::steady_clock::time_point deadline)
+{
+  if (!lower.allFinite() || !upper.allFinite() || (lower.array() > upper.array()).any() ||
+      !std::isfinite(clearance) || clearance < 0 ||
+      !std::isfinite(mp_.resolution_) || mp_.resolution_ <= 0 ||
+      !std::isfinite(mp_.clamp_min_log_) || !std::isfinite(mp_.min_occupancy_log_) ||
+      mp_.min_occupancy_log_ < mp_.clamp_min_log_ ||
+      !std::isfinite(mp_.double_cylinder_radius_) || mp_.double_cylinder_radius_ < 0 ||
+      !std::isfinite(mp_.double_cylinder_offset_) || mp_.double_cylinder_offset_ < 0 ||
+      !std::isfinite(mp_.obstacles_inflation_z_up) || mp_.obstacles_inflation_z_up < 0 ||
+      !std::isfinite(mp_.obstacles_inflation_z_down) || mp_.obstacles_inflation_z_down < 0)
+    return false;
+  // Use RAW known-free voxels: the radius is included here exactly once.
+  const double xy = mp_.double_cylinder_radius_ + mp_.double_cylinder_offset_ + clearance;
+  Eigen::Vector3d lo = lower - Eigen::Vector3d(xy, xy, mp_.obstacles_inflation_z_up + clearance);
+  Eigen::Vector3d hi = upper + Eigen::Vector3d(xy, xy, mp_.obstacles_inflation_z_down + clearance);
+  for (int a = 0; a < 3; ++a)
+  {
+    lo[a] = std::nextafter(lo[a], -std::numeric_limits<double>::infinity());
+    hi[a] = std::nextafter(hi[a], std::numeric_limits<double>::infinity());
+  }
+  if (!isInMap(lo) || !isInMap(hi)) return false;
+  Eigen::Vector3i first, last;
+  posToIndex(lo, first);
+  posToIndex(hi, last);
+  int checked = 0;
+  for (int x = first.x(); x <= last.x(); ++x)
+    for (int y = first.y(); y <= last.y(); ++y)
+      for (int z = first.z(); z <= last.z(); ++z)
+      {
+        if ((checked++ % 256 == 0) && std::chrono::steady_clock::now() >= deadline) return false;
+        const Eigen::Vector3i id(x, y, z);
+        const double occupancy = md_.occupancy_buffer_[toAddress(id)];
+        if (!std::isfinite(occupancy) || occupancy < mp_.clamp_min_log_ ||
+            occupancy > mp_.min_occupancy_log_) return false;
+      }
+  return std::chrono::steady_clock::now() < deadline;
 }
 
 void GridMap::resetCellByAddressForSliding(int addr, const std::vector<char>& clear_mask)

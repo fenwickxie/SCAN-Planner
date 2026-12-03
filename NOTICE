@@ -20,3 +20,11 @@ ament_cmake, colcon, rclcpp, RViz2, tf2_ros and ROS 2 launch integration.
 
 The upstream authors and maintainers are not affiliated with, and do not
 necessarily endorse, this port.
+
+The optional hard-constrained optimizer links SCS 3.2.9:
+  https://github.com/cvxgrp/scs/tree/3.2.9
+SCS is MIT licensed; its bundled AMD and QDLDL components carry BSD-3-Clause
+and Apache-2.0 terms, respectively. Their original licenses and notices must
+accompany binary distributions that include them. They are separate from
+this repository's original research implementation and are not endorsed
+by the upstream SCAN-Planner authors.

@@ -35,6 +35,83 @@ colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release -DUSE_GPU
 ```
 仓库不再链接自带的 x86_64 架构 GLFW 动态库，GPU 构建依赖系统安装的 GLFW、GLEW 和 OpenGL 相关包。
 
+### 可选：硬约束局部轨迹后端
+
+默认 `optimization.backend: lbfgs`，保留原反弹、精修和复查流程。新增 `socp` 后端独立于 `BsplineOptimizer`：只共用前端状态、A*、均匀三次样条及发布接口，不复用反弹锚点、L-BFGS 状态或软优化精修。实现入口：
+
+- [独立优化器 API](src/planner/bspline_opt/include/bspline_opt/hard_constraint_optimizer.h)：只依赖 Eigen；接收参考点、固定时间间隔、端点状态和逐段盒状走廊。
+- [稀疏锥模型及独立验收](src/planner/bspline_opt/src/hard_constraint_optimizer.cpp)：二次平滑／贴合目标，端点等式、走廊面、三维速度／加速度二阶锥。
+- [管理器接入](src/planner/plan_manage/src/planner_manager.cpp)：参数选后端、搜索引导、构廊、固定时间重试及发布前全段验收。
+- [体素认证](src/planner/plan_env/src/grid_map.cpp)：`certifyBodyBox` 核查整个机身包络触及的原始已知自由体素。
+
+#### 构建依赖
+
+采用 MIT 许可的 **SCS 3.2.9 原生 C 求解器**，无需 Python 服务、Rust 或商业求解器。SCS 用算子分裂法求二次锥问题，并不是教程中用来讲解的原始—对偶内点法；模型相同，数值迭代方法不同。代码仅接受 `SCS_SOLVED`，不接受 inaccurate 结果，并独立复核返回控制点。默认 `SCAN_ENABLE_SOCP=OFF` 时无需安装 SCS；选择不可用的 `socp` 会明确启动失败，不降级。
+
+在独立依赖目录构建，下面命令无需 root：
+
+```bash
+mkdir -p "$HOME/.local/src/scan-scs"
+cd "$HOME/.local/src/scan-scs"
+curl -fL https://codeload.github.com/cvxgrp/scs/tar.gz/refs/tags/3.2.9 -o scs-3.2.9.tar.gz
+echo 'f3d9095fb01fd634d12ccbe6f79ed2acbb7101ad57b723157d44a49cbe187669  scs-3.2.9.tar.gz' | sha256sum -c -
+tar -xzf scs-3.2.9.tar.gz
+cmake -S scs-3.2.9 -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local/opt/scan-scs-3.2.9" \
+  -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DBUILD_TESTING=OFF -DUSE_LAPACK=OFF -DSFLOAT=OFF -DDLONG=OFF
+cmake --build build -j2
+cmake --install build
+```
+
+如分发静态链接后的二进制，还需随分发保留 SCS 的 MIT、其内置 AMD 的 BSD-3-Clause 与 QDLDL 的 Apache-2.0 许可／声明，位于该版本源码的 `LICENSE.txt`、`linsys/external/amd/LICENSE.txt`、`linsys/external/qdldl/LICENSE`；本工程不重新授权这些第三方组件。
+
+回到本工作空间根目录，在已加载 ROS 2 的终端构建：
+
+```bash
+colcon build --symlink-install --packages-up-to scan_planner --cmake-args \
+  -DCMAKE_BUILD_TYPE=Release -DSCAN_ENABLE_SOCP=ON \
+  -Dscs_DIR="$HOME/.local/opt/scan-scs-3.2.9/lib/cmake/scs"
+source install/setup.bash
+ros2 launch scan_planner run.launch.py optimizer_backend:=socp
+```
+
+`optimizer_backend:=lbfgs` 可明确选择原后端。不传此启动参数则读取 [planner.yaml](src/planner/plan_manage/config/planner.yaml) 的 `optimization.backend`，默认仍为 `lbfgs`。后端选择和 `hard.*` 为启动时配置，在声明时设为只读；调整后重启节点，不支持在轨迹执行中热切换。关闭构建功能时用 `-DSCAN_ENABLE_SOCP=OFF` 重新构建，不需要删除原求解器代码。
+
+#### 参数与失败处理
+
+全部参数默认值在 [planner.yaml](src/planner/plan_manage/config/planner.yaml)。硬模式的物理上限统一读取 `manager.max_vel`、`manager.max_acc`，**不使用**原软罚权重或 `optimization.vel_tolerance`／`acc_tolerance` 来放宽上限。
+
+| 参数 | 默认值与含义 |
+|---|---|
+| `hard.smooth_weight`、`hard.reference_weight` | 各 1.0；三阶差分平方、偏离参考点平方的权重，必须为正。 |
+| `hard.fix_height` | `true`；固定内部控制点的参考 Z，首尾三点由给定边界状态与本轮时间确定。即使固定 Z，也约束三维模长。 |
+| `hard.clearance` | 0.20 m；机身模型与障碍／未知／越界之间额外的三维裕量，不是单纯中心距。包括地面方向，必须结合实际机身参考高度核实。 |
+| `hard.geometry_margin` | 0.002 m；求解时向内收紧走廊面；独立验收按未收紧的认证盒检查，不接受正的越界量。 |
+| `hard.velocity_margin`、`hard.acceleration_margin` | 0.005 m/s、0.005 m/s²；求解上限比物理上限低的量；独立验收仍按原物理界。 |
+| `hard.position_tolerance`、`hard.velocity_tolerance`、`hard.acceleration_tolerance` | 各 `1e-5`，单位分别为 m、m/s、m/s²；端点等式残差；位置容差也用于内部固定 Z 的复核。不是允许穿出走廊的误差。 |
+| `hard.solver_tolerance`、`hard.max_iterations` | `1e-7`、10000；SCS 收敛设置，与独立物理验收分开。 |
+| `hard.max_control_points` | 200，允许配置 6–2000；超出直接拒绝。首尾各三点，至少六点；少于六点不使用重叠边界特例。 |
+| `hard.time_budget` | 0.50 s；从硬后端引导搜索开始至最终认证的总接收预算，不含前面的多项式采样／拟合；超时结果不发布。不是实时线程的抢占式上限。 |
+| `hard.time_retries`、`hard.time_scale` | 6、1.3；初次外最多六次增大节点间隔，每次重新组装边界与运动锥。仅对模型报告不可行重试；几何冲突也可能不可行，增时不保证解决。 |
+| `hard.search_resolution` | 0.10 m；A* 步长不小于体素分辨率。仅提供绕行参考，不作为认证。 |
+| `hard.corridor_expansion_xy`、`hard.corridor_expansion_z` | 0.8 m、0.2 m；每段种子向两侧扩张的最大距离，按体素分辨率试扩。 |
+
+硬模式完整处理链为：整个局部段 A* 引导 → 按弧长重采样参考点 → 为每个三次段建立盒状走廊 → 固定 `h` 求解 → 不可行时有界增时重解 → 独立检查端点、所有相关差分、每段四点 → 按最新空间复认证 → 更新本次局部轨迹。起点取输入位置／速度／加速度，终点取局部目标位置／速度和零加速度；它们不再只是拟合的软边界。硬模式通过可选查询回调让 A* 使用相同的已知自由机身认证，并额外留一个搜索步长及几何余量以帮助插值；搜索节点本身不替代最终走廊认证。原软模式不传回调，保留原双圆柱查询行为。
+
+认证使用**原始体素**，将盒子扩成保守机身包络：XY 各扩大“圆柱半径 + 前后轴心偏移 + 净距”，下方扩大 `obstacles_inflation_z_up + 净距`，上方扩大 `obstacles_inflation_z_down + 净距`。逐体素核查全部体积及触及边界，不仅检查角点；因此不再叠加已膨胀层的半径。未知、越界、占据或超时均失败。相邻三次段共享的三个控制点同时约束在相关盒子中，不能只约束各段中点。**这是保守的全航向外包盒**：窄道和急弯可能确实可走但本方案无解，不能把无解解释为环境无路。
+
+无解、超时、数值失败、空间版本失效和独立校核失败均不更新轨迹 ID、不回退发布软轨迹；继续使用现有 FSM 的重规划／紧急处置逻辑，旧轨迹不因此获得新的安全证书。现有 `EmergencyStop` 行为未改写，也不是本后端认证轨迹。空间版本检查依赖当前节点的 `SingleThreadedExecutor`；现有 `GridMap` 没有并发快照锁，不能直接改为多线程并发更新。若后续改变节点线程模型，必须先补充快照／同步。
+
+验收命令：
+
+```bash
+colcon test --packages-select bspline_opt scan_planner --ctest-args --output-on-failure
+colcon test-result --verbose
+```
+
+测试覆盖柜边解析解、相邻走廊冲突、三维而非逐轴限速、增时后的端点保持、未知／内部障碍／全机身包络、超时拒绝、完整硬模式规划与失败不更新，以及默认 L-BFGS 的正常规划。以上是离线和合成空间验证，不代表已完成真实机器人、动态障碍或窄弯场景认证。
+
 ## 快速启动
 
 启动自定义确定性仿真器与规划器：

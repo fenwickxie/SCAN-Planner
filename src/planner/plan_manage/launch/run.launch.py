@@ -25,6 +25,9 @@ def _setup(context):
     controller_mode = LaunchConfiguration("controller_mode").perform(context)
     keypoints_file = LaunchConfiguration("keypoints_file").perform(context)
     navi_mode = int(LaunchConfiguration("navi_mode").perform(context))
+    optimizer_backend = LaunchConfiguration("optimizer_backend").perform(context)
+    if optimizer_backend not in ("", "lbfgs", "socp"):
+        raise RuntimeError("optimizer_backend must be empty, lbfgs, or socp")
     if sensor_type not in ("lidar", "depth"):
         raise RuntimeError("sensor_type must be 'lidar' or 'depth'")
     if controller_mode not in ("open_loop", "closed_loop"):
@@ -67,6 +70,8 @@ def _setup(context):
         "grid_map.cloud_is_world": cloud_is_world,
         "grid_map.need_extrinsic": need_extrinsic,
     }
+    if optimizer_backend:
+        planner_overrides["optimization.backend"] = optimizer_backend
     actions = [
         Node(
             package="scan_planner",
@@ -194,6 +199,7 @@ def generate_launch_description():
         [
             DeclareLaunchArgument("is_real_world", default_value="false"),
             DeclareLaunchArgument("navi_mode", default_value="1"),
+            DeclareLaunchArgument("optimizer_backend", default_value=""),
             DeclareLaunchArgument("sensor_type", default_value="lidar"),
             DeclareLaunchArgument("controller_mode", default_value="closed_loop"),
             DeclareLaunchArgument("keypoints_file", default_value=""),

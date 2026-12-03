@@ -15,6 +15,7 @@ find_package(nav_msgs REQUIRED)
 find_package(path_searching REQUIRED)
 find_package(plan_env REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(scan_planner_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -26,7 +27,7 @@ find_package(visualization_msgs REQUIRED)
 
 set(scan_planner_dependencies
   ament_index_cpp bspline_opt geometry_msgs nav_msgs path_searching plan_env
-  rclcpp scan_planner_msgs sensor_msgs std_msgs tf2 tf2_geometry_msgs tf2_ros
+  rclcpp rcl_interfaces scan_planner_msgs sensor_msgs std_msgs tf2 tf2_geometry_msgs tf2_ros
   traj_utils visualization_msgs)
 
 add_executable(scan_planner_node
@@ -58,6 +59,16 @@ install(PROGRAMS scripts/keypoint_recorder.py
 
 if(BUILD_TESTING)
   find_package(launch_testing_ament_cmake REQUIRED)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_optimizer_backend
+    test/test_optimizer_backend.cpp src/planner_manager.cpp)
+  if(TARGET test_optimizer_backend)
+    target_include_directories(test_optimizer_backend PRIVATE include)
+    target_compile_definitions(test_optimizer_backend PRIVATE
+      PLANNER_TEST_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/planner.yaml")
+    ament_target_dependencies(test_optimizer_backend ${scan_planner_dependencies})
+    target_link_libraries(test_optimizer_backend Eigen3::Eigen)
+  endif()
   add_launch_test(test/test_planner_startup.py TIMEOUT 30)
   add_launch_test(test/test_waypoint_parameters.py TIMEOUT 30)
 endif()

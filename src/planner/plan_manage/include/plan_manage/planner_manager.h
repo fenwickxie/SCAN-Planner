@@ -5,6 +5,7 @@
 
 #include <bspline_opt/bspline_optimizer.h>
 #include <bspline_opt/uniform_bspline.h>
+#include <bspline_opt/hard_constraint_optimizer.h>
 #include <plan_env/grid_map.h>
 #include <plan_manage/plan_container.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -47,6 +48,17 @@ namespace scan_planner
     PlanningVisualization::Ptr visualization_;
 
     BsplineOptimizer::Ptr bspline_optimizer_rebound_;
+    std::string optimizer_backend_{"lbfgs"};
+    AStar::Ptr hard_search_;
+    HardOptimizerOptions hard_options_;
+    double hard_clearance_{0.20};
+    double hard_time_budget_{0.50};
+    double hard_time_scale_{1.3};
+    double hard_search_resolution_{0.10};
+    int hard_time_retries_{6};
+    Eigen::Vector3d hard_corridor_expansion_{0.8, 0.8, 0.2};
+    bool optimizeHardTrajectory(Eigen::MatrixXd &points, double &interval,
+                                const TrajectoryBoundary &start, const TrajectoryBoundary &end);
 
     int continuous_failures_count_{0};
 

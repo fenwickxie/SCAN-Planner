@@ -91,7 +91,7 @@ vector<GridNodePtr> AStar::retrievePath(GridNodePtr current)
     return path;
 }
 
-bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d end_pt, Vector3i &start_idx, Vector3i &end_idx)
+bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d end_pt, Vector3i &start_idx, Vector3i &end_idx, const OccupancyQuery &query)
 {
     if (!Coord2Index(start_pt, start_idx) || !Coord2Index(end_pt, end_idx))
         return false;
@@ -102,7 +102,7 @@ bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d en
     const double path_yaw = std::atan2(start_to_end(1), start_to_end(0));
     start_to_end.normalize();
 
-    int occ = checkOccupancy(Index2Coord(start_idx), path_yaw);
+    int occ = checkOccupancy(Index2Coord(start_idx), path_yaw, query);
     if (occ)
     {
         //ROS_WARN("Start point is insdide an obstacle.");
@@ -112,7 +112,7 @@ bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d en
             if (!Coord2Index(start_pt, start_idx))
                 return false;
 
-            occ = checkOccupancy(Index2Coord(start_idx), path_yaw);
+            occ = checkOccupancy(Index2Coord(start_idx), path_yaw, query);
             if (occ == -1)
             {
                 RCLCPP_WARN(rclcpp::get_logger("path_searching"), "[Astar] Start point outside the map region.");
@@ -121,7 +121,7 @@ bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d en
         } while (occ);
     }
 
-    occ = checkOccupancy(Index2Coord(end_idx), path_yaw);
+    occ = checkOccupancy(Index2Coord(end_idx), path_yaw, query);
     if (occ)
     {
         //ROS_WARN("End point is insdide an obstacle.");
@@ -131,7 +131,7 @@ bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d en
             if (!Coord2Index(end_pt, end_idx))
                 return false;
 
-            occ = checkOccupancy(Index2Coord(end_idx), path_yaw);
+            occ = checkOccupancy(Index2Coord(end_idx), path_yaw, query);
             if (occ == -1)
             {
                 RCLCPP_WARN(rclcpp::get_logger("path_searching"), "[Astar] End point outside the map region.");
@@ -145,6 +145,11 @@ bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d en
 
 ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d end_pt)
 {
+    return AstarSearch(step_size, start_pt, end_pt, {});
+}
+
+ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d end_pt, const OccupancyQuery &query)
+{
     const auto time_1 = std::chrono::steady_clock::now();
     ++rounds_;
 
@@ -153,7 +158,7 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
     center_ = (start_pt + end_pt) / 2;
 
     Vector3i start_idx, end_idx;
-    if (!ConvertToIndexAndAdjustStartEndPoints(start_pt, end_pt, start_idx, end_idx))
+    if (!ConvertToIndexAndAdjustStartEndPoints(start_pt, end_pt, start_idx, end_idx, query))
     {
         RCLCPP_ERROR(rclcpp::get_logger("path_searching"),
                      "Unable to handle the initial or end point, force return!");
@@ -253,7 +258,7 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                 neighborPtr->rounds = rounds_;
 
                 const double neighbor_yaw = std::atan2(static_cast<double>(dy), static_cast<double>(dx));
-                if (checkOccupancy(Index2Coord(neighborPtr->index), neighbor_yaw))
+                if (checkOccupancy(Index2Coord(neighborPtr->index), neighbor_yaw, query))
                 {
                     continue;
                 }

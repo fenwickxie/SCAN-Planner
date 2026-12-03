@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cv_bridge/cv_bridge.h>
 #include <cmath>
+#include <chrono>
+#include <cstdint>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
 #include <random>
@@ -194,12 +196,16 @@ public:
   inline double getResolution();
   Eigen::Vector3d getOrigin();
   int getVoxelNum();
+  uint64_t revision() const { return revision_; }
+  bool certifyBodyBox(const Eigen::Vector3d &lower, const Eigen::Vector3d &upper,
+                      double clearance, std::chrono::steady_clock::time_point deadline);
 
   typedef std::shared_ptr<GridMap> Ptr;
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
 private:
+  uint64_t revision_{0};
   MappingParameters mp_;
   MappingData md_;
 
